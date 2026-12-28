@@ -130,7 +130,11 @@ textarea{min-height:140px;font:13px/1.4 ui-monospace,Menlo,Consolas,monospace}
 .report table{font-size:13px}.report th,.report td{border-color:#ddd;color:#111}.report th{color:#555}
 .report .kpis .kpi{background:#f4f6fb;border-color:#dde2ee}.report .kpi b{font-size:22px;color:#0b1f4b}.report .kpi span{color:#555}
 @media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;color:var(--mut);font-size:12px}.stack td:empty{display:none}}
-@media print{header,.noprint,.tabs{display:none!important}body{background:#fff}main{padding:0;max-width:none}.report{border:0;padding:0}}
+#strip:empty{display:none}
+#strip{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 16px;background:#ffd84d;color:#1c1600;font-weight:600}
+#strip.bad{background:#b3261e;color:#fff}
+#strip span{flex:1 1 220px}
+@media print{#strip,header,.noprint,.tabs{display:none!important}body{background:#fff}main{padding:0;max-width:none}.report{border:0;padding:0}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -140,6 +144,7 @@ textarea{min-height:140px;font:13px/1.4 ui-monospace,Menlo,Consolas,monospace}
   <div class="who" id="who"></div>
   <button class="lnk" id="roleBtn" data-act="role" hidden>Changer de rôle</button>
 </header>
+<div id="strip" role="status"></div>
 <main id="main"><p class="mut">Chargement…</p></main>
 <div id="ov" hidden role="dialog" aria-modal="true"></div>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -183,7 +188,7 @@ function beep(kind) {
 
 /* ---------- stockage (IndexedDB, repli en mémoire) ---------- */
 let saveWarned = false;
-function warnSave() { if (!saveWarned) { saveWarned = true; toast('Attention : enregistrement impossible sur cet appareil. Exportez la mission régulièrement.', 6000); } }
+function warnSave() { if (!saveWarned) { saveWarned = true; toast('Attention : enregistrement impossible sur cet appareil.', 6000); strip(); } }
 const DB = {
   h: null,
   open() {
@@ -214,6 +219,8 @@ const DB = {
 };
 
 /* ---------- état ---------- */
+const BACKUP_EVERY = 50;    // lignes comptées entre deux rappels de sauvegarde
+const ARCH = new Map();     // autres inventaires gardés sur cet appareil, par identifiant
 let M = null;               // mission
 const A = new Map(), R = new Map();   // articles par code, par référence
 let S = [], E = [];         // lignes de comptage, événements
@@ -228,6 +235,58 @@ function indexArticles(list) {
 function lookup(raw) {
   const c = String(raw).trim();
   return A.get(c) || (c.length === 12 && A.get('0' + c)) || (c.length === 13 && c[0] === '0' && A.get(c.slice(1))) || R.get(norm(c)) || null;
+}
+/* ---------- plusieurs inventaires sur un appareil ---------- */
+const archKey = id => 'arch:' + id;
+const isWorthKeeping = d => !!d.mission && !d.mission.demo && !!(d.scans.length || d.articles.length || d.mission.client || d.mission.zones.length);
+async function loadArchives() {
+  if (!DB.h) return;
+  const l = await DB.tx('meta', 'readonly', s => s.getAll(IDBKeyRange.bound('arch:', 'arch:\uffff'))).catch(() => []);
+  ARCH.clear(); (l || []).forEach(d => ARCH.set(d.mission.id, d));
+}
+/* Met de côté l'inventaire en cours et ouvre `next` (ou rien). Une seule transaction : tout passe, ou rien ne change.
+   On relit la base et non la mémoire, pour garder aussi ce qu'un autre onglet a compté. */
+async function switchTo(next, dropCurrent) {
+  const load = d => {
+    M = d ? d.mission : null; S = d ? d.scans || [] : []; E = d ? d.events || [] : []; indexArticles(d ? d.articles || [] : []);
+    if (M) M.settings = Object.assign({qtyMode: 'ask', threshold: 500}, M.settings || {});
+    st.counter = null; st.zone = null; st.last = null; st.imp = null; st.report = null;
+  };
+  if (!DB.h) {
+    if (M && !dropCurrent) { const cur = JSON.parse(missionFile()); if (isWorthKeeping(cur)) ARCH.set(M.id, cur); }
+    if (next) ARCH.delete(next.mission.id);
+    load(next); return true;
+  }
+  try {
+    await new Promise((res, rej) => {
+      const t = DB.h.transaction(['meta', 'articles', 'scans', 'events'], 'readwrite');
+      t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error);
+      const o = n => t.objectStore(n); const cur = {format: 'inventaire-beta', v: 1, savedAt: Date.now(), device: DEV};
+      const reads = [['mission', o('meta').get('mission')], ['articles', o('articles').getAll()], ['scans', o('scans').getAll()], ['events', o('events').getAll()]];
+      let left = reads.length;
+      reads.forEach(([k, q]) => { q.onsuccess = () => {
+        cur[k] = q.result; if (--left) return;
+        if (!dropCurrent && isWorthKeeping(cur)) o('meta').put(cur, archKey(cur.mission.id));
+        ['articles', 'scans', 'events'].forEach(n => { o(n).clear(); if (next) (next[n] || []).forEach(v => o(n).put(v)); });
+        if (next) { o('meta').put(next.mission, 'mission'); o('meta').delete(archKey(next.mission.id)); } else o('meta').delete('mission');
+      }; });
+    });
+  } catch (e) { toast('Impossible de changer d\'inventaire. Rien n\'a été effacé.', 5000); return false; }
+  load(next); await loadArchives(); if (TABS_SYNC) TABS_SYNC.postMessage('switch');
+  return true;
+}
+let TABS_SYNC = null;
+try { TABS_SYNC = new BroadcastChannel('inventaire-beta'); TABS_SYNC.onmessage = () => location.reload(); } catch (e) {}
+const linesOf = d => { const v = new Set((d.events || []).filter(e => e.kind === 'void').map(e => e.target)); return d.scans.filter(l => !v.has(l.uid)).length; };
+const nLines = n => `${fmt(n)} ligne${n > 1 ? 's' : ''} comptée${n > 1 ? 's' : ''}`;
+const unsaved = () => M && !M.demo ? S.filter(l => l.ts > (M.backupTs || 0)).length : 0;
+function strip() {
+  const el = $('#strip'); el.className = saveWarned ? 'bad' : '';
+  const n = unsaved();
+  if (saveWarned) el.innerHTML = `<span>Cet appareil n'enregistre plus vos comptages. Sauvegardez avant de fermer.</span>${M ? '<button class="btn sm" data-act="saveMission">Sauvegarder</button>' : ''}`;
+  else if (M && M.demo && st.view !== 'home') el.innerHTML = '<span>DÉMO : données inventées. Ne comptez pas ici.</span><button class="btn sm" data-act="home">Mes inventaires</button>';
+  else if (n >= BACKUP_EVERY && st.view !== 'home') el.innerHTML = `<span>${fmt(n)} lignes sans copie de sauvegarde.</span><button class="btn sm" data-act="saveMission">Sauvegarder</button>`;
+  else el.innerHTML = '';
 }
 function saveMeta() { if (M) DB.put('meta', M, 'mission'); }
 const zoneName = id => { const z = M.zones.find(z => z.id === id); return z ? z.name : '(zone supprimée)'; };
@@ -281,23 +340,26 @@ function render() {
   $('#who').textContent = M ? (M.client || 'Mission sans nom') + (st.counter && ['count', 'pickZone'].includes(st.view) ? ' · ' + counterName(st.counter) : '') : '';
   $('#roleBtn').hidden = !M || st.view === 'role' || st.view === 'home';
   if (!M) st.view = 'home';
-  else if (st.view === 'home') st.view = 'role';
   if (st.view === 'count' && (!st.counter || !st.zone || !M.zones.some(z => z.id === st.zone))) st.view = 'pickZone';
   if (st.view === 'pickZone' && (!st.counter || !M.counters.some(c => c.id === st.counter))) st.view = 'pickCounter';
   ({home: vHome, role: vRole, pickCounter: vPickCounter, pickZone: vPickZone, count: vCount, manager: vManager})[st.view]();
+  strip();
   if (st.view === 'count') focusScan();
 }
 
 /* ---------- vues : accueil ---------- */
 function vHome() {
+  const mine = M ? `<li><span><b>${esc(M.client || 'Mission sans nom')}</b>${M.demo ? ' (démo)' : ''}<br><small class="mut">${esc(M.date)} · ${nLines(compute().live.length)} · en cours</small></span><button class="btn sm pri" data-act="role">Continuer</button></li>` : '';
+  const others = [...ARCH.values()].sort((a, b) => b.savedAt - a.savedAt).map(d => `<li><span><b>${esc(d.mission.client || 'Mission sans nom')}</b><br><small class="mut">${esc(d.mission.date)} · ${nLines(linesOf(d))}</small></span><button class="btn sm" data-act="resume" data-id="${esc(d.mission.id)}">Ouvrir</button><button class="btn sm danger" data-act="dropArch" data-id="${esc(d.mission.id)}">Supprimer</button></li>`).join('');
   main.innerHTML = `
+  ${mine || others ? `<div class="card"><h2>Mes inventaires sur cet appareil</h2><ul class="listed">${mine}${others}</ul></div>` : ''}
   <section class="hero">
     <div>
       <h1>Un inventaire juste, même avec des compteurs qui débutent.</h1>
       <p>Importez la liste d'articles du client, découpez le stock en zones, faites scanner au terminal ou au téléphone, contrôlez les écarts, puis remettez le fichier CSV et le rapport.</p>
     </div>
     <div class="choices">
-      <button class="choice main" data-act="demo"><b>Essayer avec la démo</b><span>Une petite pharmacie fictive, déjà à moitié comptée.</span></button>
+      <button class="choice main" data-act="demo"><b>Essayer avec la démo</b><span>Une petite pharmacie fictive, déjà à moitié comptée. Vos inventaires sont gardés.</span></button>
     </div>
   </section>
   <div class="choices">
@@ -893,15 +955,20 @@ function reportDoc() {
 }
 async function saveFile(name, data, mime) {
   if (SANDBOX) {
-    if (DL) { try { await DL.save({filename: name, data}); toast('Fichier enregistré.'); return; } catch (e) { if (e && e.code === 'declined') return; } }
+    if (DL) { try { await DL.save({filename: name, data}); toast('Fichier enregistré.'); return true; } catch (e) { if (e && e.code === 'declined') return false; } }
     copyDialog(name, typeof data === 'string' ? data : '');
-    return;
+    return true;
+  }
+  if (navigator.standalone && navigator.canShare) {   // icône iPhone : feuille de partage (Fichiers, AirDrop, mail)
+    try { const f = new File([data], name, {type: mime || 'text/plain'}); if (navigator.canShare({files: [f]})) { await navigator.share({files: [f]}); return true; } }
+    catch (e) { if (e && e.name === 'AbortError') return false; }
   }
   try {
     const blob = new Blob([data], {type: mime || 'text/plain'}); const u = URL.createObjectURL(blob);
     const a = document.createElement('a'); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(u), 4000); toast('Fichier enregistré : ' + name);
   } catch (e) { copyDialog(name, typeof data === 'string' ? data : ''); }
+  return true;
 }
 function copyDialog(name, text) {
   openOv(`<div class="dlg wide"><h2>${esc(name)}</h2><p class="mut small">Le téléchargement n'est pas disponible ici. Copiez le contenu et collez-le dans un fichier.</p><textarea id="cpT" readonly></textarea><div class="row" style="margin-top:10px"><button class="btn pri" id="cpB">Copier</button><button class="btn" data-act="closeOv">Fermer</button></div></div>`);
@@ -923,11 +990,10 @@ async function readMissionFiles(files, mergeOnly) {
     let d; try { d = JSON.parse(decodeText(await f.arrayBuffer())); } catch (e) { toast('Fichier illisible : ' + f.name); continue; }
     if (!d || d.format !== 'inventaire-beta' || !d.mission) { toast('Ce n\'est pas un fichier de mission : ' + f.name); continue; }
     if (!M || (M.id !== d.mission.id && !mergeOnly)) {
-      if (M && !(await ask(`Ce fichier contient une autre mission (« ${esc(d.mission.client || 'sans nom')} »). Remplacer la mission actuelle de cet appareil ?`, 'Remplacer'))) continue;
-      await DB.clear('articles'); await DB.clear('scans'); await DB.clear('events');
-      M = d.mission; S = d.scans || []; E = d.events || []; indexArticles(d.articles || []);
-      await DB.putMany('articles', d.articles || []); await DB.putMany('scans', S); await DB.putMany('events', E); saveMeta();
-      replaced = true; continue;
+      d.mission.backupTs = d.savedAt || 0;
+      const known = ARCH.get(d.mission.id);          // déjà sur l'appareil : on l'ouvre puis on fusionne, sans rien écraser
+      if (!(await switchTo(known || d))) continue;
+      replaced = true; if (!known) continue;
     }
     if (M.id !== d.mission.id) { toast('Mission différente ignorée : ' + f.name); continue; }
     const have = new Set(S.map(l => l.uid)), haveE = new Set(E.map(e => e.uid));
@@ -942,17 +1008,12 @@ async function readMissionFiles(files, mergeOnly) {
   if (replaced) { st.counter = null; st.zone = null; st.last = null; go('role'); toast('Mission ouverte.'); }
   else { render(); toast(added || addedE ? `${fmt(added)} ligne${added > 1 ? 's' : ''} ajoutée${added > 1 ? 's' : ''} par la fusion.` : 'Rien de nouveau dans ce fichier.', 4000); }
 }
-function ask(msg, yes) { return new Promise(res => confirmOv(msg, yes, () => res(true), () => res(false))); }
 let missionMode = 'open';
 $('#fileMission').onchange = e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) readMissionFiles(fs, missionMode === 'merge'); };
 $('#fileArt').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) onArticleFile(f); };
 
 function newMission(extra) {
   return Object.assign({id: rid(), client: '', address: '', date: today(), manager: '', createdAt: Date.now(), zones: [], counters: [], settings: {qtyMode: 'ask', threshold: 500}}, extra || {});
-}
-async function wipe() {
-  await DB.clear('articles'); await DB.clear('scans'); await DB.clear('events'); await DB.tx('meta', 'readwrite', s => { s.delete('mission'); }).catch(() => {});
-  M = null; S = []; E = []; A.clear(); R.clear(); st.counter = null; st.zone = null; st.last = null; st.imp = null; st.report = null;
 }
 
 /* ---------- démo ---------- */
@@ -973,7 +1034,7 @@ function demoCodesFor(zid) {
 }
 function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 async function loadDemo() {
-  await wipe();
+  if (!(await switchTo(null))) return;
   const r = rng(7);
   M = newMission({client: 'Pharmacie du Marché (exemple)', address: 'Grand-Place 1, 7500 Tournai', manager: 'Alexis', demo: true});
   M.zones = ['Officine, rayon A', 'Officine, rayon B', 'Vitrine', 'Réserve', 'Frigo'].map(n => ({id: rid(), name: n}));
@@ -1001,10 +1062,12 @@ async function loadDemo() {
 
 /* ---------- actions ---------- */
 const ACT = {
-  home: () => go(M ? 'role' : 'home'),
+  home: () => go('home'),
+  resume: async d => { const a = ARCH.get(d.id); if (a && await switchTo(a)) { st.tab = 'suivi'; go('role'); } },
+  dropArch: d => { const a = ARCH.get(d.id); if (!a) return; confirmOv(`Supprimer définitivement « ${esc(a.mission.client || 'Mission sans nom')} » (${nLines(linesOf(a))}) ?`, 'Supprimer', async () => { if (DB.h) await DB.tx('meta', 'readwrite', s => { s.delete(archKey(d.id)); }).catch(() => {}); ARCH.delete(d.id); await loadArchives(); render(); }, null, true); },
   role: () => { st.last = null; go('role'); },
-  demo: () => (M ? ask('Remplacer la mission actuelle de cet appareil par la démo ?', 'Remplacer') : Promise.resolve(true)).then(ok => ok && loadDemo()),
-  newMission: () => { const n = newMission(); (async () => { await wipe(); M = n; saveMeta(); st.tab = 'prep'; go('manager'); toast('Mission créée. Commencez par le nom du client et l\'import des articles.', 4000); })(); },
+  demo: () => loadDemo(),
+  newMission: () => { const n = newMission(); (async () => { if (!(await switchTo(null))) return; M = n; saveMeta(); st.tab = 'prep'; go('manager'); toast('Mission créée. Commencez par le nom du client et l\'import des articles.', 4000); })(); },
   openMission: () => { missionMode = 'open'; $('#fileMission').multiple = false; $('#fileMission').click(); },
   mergeFiles: () => { missionMode = 'merge'; $('#fileMission').multiple = true; $('#fileMission').click(); },
   asCounter: () => go('pickCounter', {counter: null, zone: null}),
@@ -1026,8 +1089,8 @@ const ACT = {
   renZone: d => { const z = M.zones.find(x => x.id === d.id); openOv(`<div class="dlg"><h2>Renommer la zone</h2><input type="text" id="rnI"><div class="row" style="margin-top:12px"><button class="btn pri" id="rnB">Enregistrer</button><button class="btn" data-act="closeOv">Annuler</button></div></div>`); const i = $('#rnI'); i.value = z.name; i.focus(); const sv = () => { const v = i.value.trim(); if (v) { z.name = v; saveMeta(); } closeOv(); render(); }; $('#rnB').onclick = sv; i.onkeydown = e => { if (e.key === 'Enter') sv(); }; },
   delZone: d => { const n = S.filter(l => l.zone === d.id).length; if (n) { toast(`Impossible : ${n} ligne${n > 1 ? 's' : ''} déjà comptée${n > 1 ? 's' : ''} dans cette zone.`, 3500); return; } M.zones = M.zones.filter(z => z.id !== d.id); saveMeta(); render(); },
   delCounter: d => { M.counters = M.counters.filter(c => c.id !== d.id || S.some(l => l.counter === d.id)); if (M.counters.some(c => c.id === d.id)) toast('Ce compteur a déjà des lignes : il est gardé.'); saveMeta(); render(); },
-  saveMission: () => saveFile(`mission-${slug(M.client)}-${stamp()}-${DEV}.json`, missionFile(), 'application/json'),
-  wipe: () => confirmOv('Supprimer toute la mission de cet appareil ? Les comptages non enregistrés ailleurs seront perdus.', 'Supprimer', async () => { await wipe(); go('home'); }, null, true),
+  saveMission: async () => { const m = M, ts = Date.now(); if (await saveFile(`mission-${slug(m.client)}-${stamp()}-${DEV}.json`, missionFile(), 'application/json') && M === m) { m.backupTs = ts; saveMeta(); strip(); } },
+  wipe: () => confirmOv(`Supprimer définitivement « ${esc(M.client || 'Mission sans nom')} » (${nLines(compute().live.length)}) ? Sans fichier de mission, ces comptages seront perdus.`, 'Supprimer', async () => { if (await switchTo(null, true)) go('home'); }, null, true),
   refresh: () => render(),
   zoneLines: d => zoneLinesDialog(d.id),
   recount: d => { const s = compute().Z.get(d.id); confirmOv(`Faire recompter « ${esc(s.z.name)} » ? Un autre compteur reprend la zone de zéro ; vous comparerez ensuite les deux comptages.`, 'Faire recompter', () => { addEvent({kind: 'recount', zone: d.id, round: nextRound(d.id)}); render(); toast('Zone à recompter.'); }); },
@@ -1053,8 +1116,10 @@ ov.addEventListener('click', e => { if (e.target === ov) closeOv(); });
     const m = await DB.get('meta', 'mission');
     if (m) { M = m; M.settings = Object.assign({qtyMode: 'ask', threshold: 500}, M.settings || {}); indexArticles(await DB.all('articles')); S = await DB.all('scans') || []; E = await DB.all('events') || []; }
   } else warnSave();
-  if (!M) st.view = 'home';
+  await loadArchives();
+  if (!M || M.demo) st.view = 'home'; else if (st.view === 'home') st.view = 'role';
   render();
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {}
   if (!SANDBOX && 'serviceWorker' in navigator && location.protocol === 'https:') { navigator.serviceWorker.register('sw.js').catch(() => {}); }
 })();
 }
